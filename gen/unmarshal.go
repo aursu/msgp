@@ -520,13 +520,14 @@ func (u *unmarshalGen) gSlice(s *Slice) {
 	sz := randIdent()
 	u.p.declare(sz, u32)
 	u.assignArray(sz, arrayHeader, 0)
+	u.p.shortBytesCheck(sz, u.ctx.ArgsStr())
 	if s.isAllowNil {
 		u.p.resizeSliceNoNil(sz, s)
 	} else {
 		u.p.resizeSlice(sz, s)
 	}
 	setTypeParams(s.Els, s.typeParams)
-	u.p.rangeBlock(u.ctx, s.Index, s.Varname(), u, s.Els)
+	u.p.rangeBlockGrow(u.ctx, s.Index, s.Varname(), s.TypeName(), sz, u, s.Els)
 }
 
 func (u *unmarshalGen) gMap(m *Map) {
@@ -536,6 +537,7 @@ func (u *unmarshalGen) gMap(m *Map) {
 	sz := randIdent()
 	u.p.declare(sz, u32)
 	u.assignMap(sz, mapHeader, 0)
+	u.p.shortBytesCheck(sz, u.ctx.ArgsStr())
 
 	// allocate or clear map
 	u.p.resizeMap(sz, m)

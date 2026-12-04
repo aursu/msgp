@@ -400,7 +400,9 @@ func (p *printer) resizeMap(size string, m *Map) {
 		return
 	}
 	p.printf("\nif %s == nil {", vn)
-	p.printf("\n%s = make(%s, %s)", vn, m.TypeName(), size)
+	// Not more than preallocLimit on the word of the header: the map
+	// grows as its entries decode.
+	p.printf("\nif %[3]s > %[4]d { %[1]s = make(%[2]s, %[4]d) } else { %[1]s = make(%[2]s, %[3]s) }", vn, m.TypeName(), size, preallocLimit)
 	p.printf("\n} else if len(%s) > 0 {", vn)
 	p.clearMap(vn)
 	p.closeblock()
@@ -511,15 +513,41 @@ func (p *printer) wrapErrCheck(ctx string) {
 	p.print("\n}")
 }
 
+// preallocLimit is the number of elements a generated decoder allocates
+// at most for a slice or a map on the word of its header alone. The header
+// is the sender's claim (up to 2^32-1), read before any element: a slice
+// or map made of it lets a few bytes reserve gigabytes. Beyond the limit
+// the decoder allocates as the elements arrive, so that memory follows
+// the data received.
+const preallocLimit = 1024
+
+// resizeSlice makes the slice ready for size elements: an existing one
+// that is large enough is reused, otherwise a new one is made, of at most
+// preallocLimit elements. rangeBlockGrow, which must follow, appends the
+// rest as they decode.
 func (p *printer) resizeSlice(size string, s *Slice) {
-	p.printf("\nif cap(%[1]s) >= int(%[2]s) { %[1]s = (%[1]s)[:%[2]s] } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName())
+	p.printf("\nif cap(%[1]s) >= int(%[2]s) { %[1]s = (%[1]s)[:%[2]s] } else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
 }
 
 // resizeSliceNoNil will resize a slice and will not allow nil slices.
+// See resizeSlice.
 func (p *printer) resizeSliceNoNil(size string, s *Slice) {
 	p.printf("\nif %[1]s != nil && cap(%[1]s) >= int(%[2]s) {", s.Varname(), size)
 	p.printf("\n%[1]s = (%[1]s)[:%[2]s]", s.Varname(), size)
-	p.printf("\n} else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName())
+	p.printf("\n} else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
+}
+
+// shortBytesCheck refuses, in an unmarshaler, a header that claims more
+// elements than there are bytes left: every element takes at least one.
+func (p *printer) shortBytesCheck(size string, ctx string) {
+	p.printf("\nif uint64(%s) > uint64(len(bts)) {", size)
+	if ctx != "" {
+		p.printf("\nerr = msgp.WrapError(msgp.ErrShortBytes, %s)", ctx)
+	} else {
+		p.print("\nerr = msgp.WrapError(msgp.ErrShortBytes)")
+	}
+	p.printf("\nreturn")
+	p.print("\n}")
 }
 
 func (p *printer) arrayCheck(want string, got string) {
@@ -539,6 +567,39 @@ func (p *printer) rangeBlock(ctx *Context, idx string, iter string, t traversal,
 	// If we want this to happen in the future, it should be a unique tag.
 	inner.SetIsAllowNil(false)
 	p.printf("\n for %s := range %s {", idx, iter)
+	next(t, inner)
+	p.closeblock()
+	ctx.Pop()
+}
+
+// rangeBlockGrow is rangeBlock for a slice sized by resizeSlice: it
+// decodes size elements, and lengthens the slice by one whenever the next
+// element is beyond its length. A full slice doubles, but not beyond size:
+// append would grow a large slice by a quarter at a time, which costs
+// about five times its final size in allocations. does:
+//
+//	for idx := 0; uint32(idx) < size; idx++ {
+//	    if idx == len(iter) {
+//	        if idx == cap(iter) {
+//	            iter = append(make([]T, 0, min(2*uint64(idx), uint64(size))), iter...)
+//	        }
+//	        iter = iter[:idx+1]
+//	    }
+//	    {{generate inner}}
+//	}
+func (p *printer) rangeBlockGrow(ctx *Context, idx string, iter string, sliceType string, size string, t traversal, inner Elem) {
+	ctx.PushVar(idx)
+	// Tags on slices do not extend to the elements, so we always disable allownil on elements.
+	inner.SetIsAllowNil(false)
+	// No identifier of its own for the grown slice: the generated names
+	// are numbered, and one more would rename all that follow.
+	p.printf("\n for %[1]s := 0; uint32(%[1]s) < %[2]s; %[1]s++ {", idx, size)
+	p.printf("\nif %[1]s == len(%[2]s) {", idx, iter)
+	p.printf("\nif %[1]s == cap(%[2]s) {", idx, iter)
+	p.printf("\n%[2]s = append(make(%[3]s, 0, min(2*uint64(%[1]s), uint64(%[4]s))), %[2]s...)", idx, iter, sliceType, size)
+	p.printf("\n}")
+	p.printf("\n%[2]s = (%[2]s)[:%[1]s+1]", idx, iter)
+	p.printf("\n}")
 	next(t, inner)
 	p.closeblock()
 	ctx.Pop()

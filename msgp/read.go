@@ -1005,12 +1005,43 @@ func (m *Reader) ReadBytes(scratch []byte) (b []byte, err error) {
 			err = ErrLimitExceeded
 			return
 		}
-		b = make([]byte, read)
-	} else {
-		b = scratch[0:read]
+		return m.readFullGrow(read)
 	}
+	b = scratch[0:read]
 	_, err = m.R.ReadFull(b)
 	return
+}
+
+// maxPreallocElements is maxPrealloc for the elements of an array: the
+// number allocated at most on the word of its header (the generator's
+// preallocLimit).
+const maxPreallocElements = 1024
+
+// maxPrealloc is the number of bytes a Reader allocates at most for a
+// string or a bin object on the word of its header alone. The header is
+// the sender's claim (up to 4 GiB), read before any of the data: a buffer
+// made of it lets five bytes reserve gigabytes, and the runtime zeroes
+// such a buffer whenever it reuses memory. Beyond the limit the buffer
+// grows as the data arrives.
+const maxPrealloc = 1 << 20
+
+// readFullGrow reads exactly n bytes into a new buffer of exactly n
+// bytes. Up to maxPrealloc it allocates the buffer at once; a larger one
+// grows, doubling, as the data arrives, so that at most twice the bytes
+// received are allocated.
+func (m *Reader) readFullGrow(n int64) (b []byte, err error) {
+	b = make([]byte, min(n, maxPrealloc))
+	filled := 0
+	for {
+		_, err = m.R.ReadFull(b[filled:])
+		if err != nil || int64(len(b)) == n {
+			return b, err
+		}
+		filled = len(b)
+		grown := make([]byte, min(n, 2*int64(filled)))
+		copy(grown, b)
+		b = grown
+	}
 }
 
 // ReadBytesLimit reads a MessagePack 'bin' object
@@ -1195,10 +1226,9 @@ fill:
 		return
 	}
 	if int64(cap(scratch)) < read {
-		b = make([]byte, read)
-	} else {
-		b = scratch[0:read]
+		return m.readFullGrow(read)
 	}
+	b = scratch[0:read]
 	_, err = m.R.ReadFull(b)
 	return
 }
@@ -1311,8 +1341,12 @@ fill:
 	// be passed to the underlying reader, and
 	// thus escape analysis *must* conclude that
 	// 'out' escapes.
-	out := make([]byte, read)
-	_, err = m.R.ReadFull(out)
+	//
+	// For the same reason a string longer than
+	// maxPrealloc is not allocated on the word
+	// of its header: readFullGrow grows the
+	// buffer as the data arrives.
+	out, err := m.readFullGrow(read)
 	if err != nil {
 		return
 	}
@@ -1615,12 +1649,16 @@ func (m *Reader) ReadIntf() (i any, err error) {
 			return
 		}
 
-		out := make([]any, int(sz))
-		for j := range out {
-			out[j], err = m.ReadIntf()
+		// Not more than maxPreallocElements on the word of the header:
+		// the slice grows as the elements decode.
+		out := make([]any, 0, min(sz, maxPreallocElements))
+		for j := uint32(0); j < sz; j++ {
+			var el any
+			el, err = m.ReadIntf()
 			if err != nil {
 				return
 			}
+			out = append(out, el)
 		}
 		i = out
 		return
