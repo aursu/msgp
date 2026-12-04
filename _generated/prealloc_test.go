@@ -265,3 +265,68 @@ func BenchmarkPreallocDecode(b *testing.B) {
 		})
 	}
 }
+
+// In an unmarshaler a slice of a small base type is made at its claimed
+// length at once, since the bytes-left check bounds the claim by the
+// message: one allocation, not one per doubling.
+func TestPreallocUnmarshalBaseOnce(t *testing.T) {
+	in := PreallocSlices{Strings: make([]string, 5000), Nilable: make([]int, 5000)}
+	msg, err := in.MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out PreallocSlices
+	if n := testing.AllocsPerRun(10, func() {
+		out = PreallocSlices{}
+		if _, err := out.UnmarshalMsg(msg); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 2 {
+		t.Fatalf("%v allocations for two slices of 5000, want 2", n)
+	}
+	if len(out.Strings) != 5000 || len(out.Nilable) != 5000 {
+		t.Fatalf("lengths %d and %d, want 5000", len(out.Strings), len(out.Nilable))
+	}
+}
+
+// What that costs at most: a claim of base elements within the bytes left
+// allocates at most 24 bytes per byte received, the size of the largest
+// small base type (a string here: 16).
+func TestPreallocUnmarshalBaseBound(t *testing.T) {
+	const count = 1 << 20
+	b := msgp.AppendString(msgp.AppendMapHeader(nil, 1), "Strings")
+	b = msgp.AppendArrayHeader(b, count)
+	b = append(b, make([]byte, count)...) // enough bytes for the count, none a valid string
+	var err error
+	n := allocated(func() { _, err = (&PreallocSlices{}).UnmarshalMsg(b) })
+	if err == nil {
+		t.Fatal("no error for invalid elements")
+	}
+	if n > 24*uint64(len(b)) {
+		t.Fatalf("allocated %d bytes for a message of %d", n, len(b))
+	}
+}
+
+// A dense slice of a base type, the case TestPreallocUnmarshalBaseOnce
+// made one allocation again.
+func BenchmarkPreallocUnmarshalInts(b *testing.B) {
+	for _, n := range []int{1000, 5000, 100000} {
+		in := PreallocSlices{Nilable: make([]int, n)}
+		for i := range in.Nilable {
+			in.Nilable[i] = 1 << 40
+		}
+		msg, err := in.MarshalMsg(nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var out PreallocSlices
+				if _, err := out.UnmarshalMsg(msg); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
