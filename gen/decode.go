@@ -516,7 +516,7 @@ func (d *decodeGen) gSlice(s *Slice) {
 		d.p.resizeSlice(sz, s)
 	}
 	setTypeParams(s.Els, s.typeParams)
-	d.p.rangeBlock(d.ctx, s.Index, s.Varname(), d, s.Els)
+	d.p.rangeBlockGrow(d.ctx, s.Index, s.Varname(), s.TypeName(), sz, d, s.Els)
 }
 
 func (d *decodeGen) gArray(a *Array) {

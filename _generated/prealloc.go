@@ -1,0 +1,29 @@
+package _generated
+
+//go:generate msgp
+
+// Types for the tests of bounded preallocation: a decoder must not
+// allocate a slice or a map on the word of its header alone.
+
+type PreallocElem struct {
+	Name string
+	Pad  [32]int64 // a large element: a claimed count times this is the harm
+}
+
+type PreallocSlices struct {
+	Elems   []PreallocElem
+	Strings []string
+	Nilable []int `msg:",allownil"`
+	Nested  [][]int
+}
+
+type PreallocMaps struct {
+	Strs  map[string]string
+	Elems map[string]PreallocElem
+}
+
+//msgp:tuple PreallocTuple
+type PreallocTuple struct {
+	Volume string
+	Elems  []PreallocElem
+}
