@@ -8,6 +8,9 @@ import (
 	"testing"
 )
 
+// allocatedBytes returns the bytes allocated while f runs. It reads the
+// counters of the whole process: a test that uses it must not run in
+// parallel with others.
 func allocatedBytes(f func()) uint64 {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -17,31 +20,69 @@ func allocatedBytes(f func()) uint64 {
 }
 
 // A str32, bin32 or array32 header that claims 2^32-1, with a few bytes
-// behind it, is refused without allocating for the claim.
+// behind it, is refused without allocating for the claim. Each case
+// carries its own input: an empty one would end at once and pass.
 func TestReaderClaims(t *testing.T) {
 	const claim = 0xffffffff
 	str := append([]byte{mstr32, 0xff, 0xff, 0xff, 0xff}, "abc"...)
 	bin := append([]byte{mbin32, 0xff, 0xff, 0xff, 0xff}, "abc"...)
 	arr := AppendArrayHeader(nil, claim)
-	cases := map[string]func(r *Reader) error{
-		"ReadString":        func(r *Reader) error { _, err := r.ReadString(); return err },
-		"ReadStringAsBytes": func(r *Reader) error { _, err := r.ReadStringAsBytes(nil); return err },
-		"ReadBytes":         func(r *Reader) error { _, err := r.ReadBytes(nil); return err },
-		"ReadIntf string":   func(r *Reader) error { _, err := r.ReadIntf(); return err },
-		"ReadIntf array":    func(r *Reader) error { _, err := r.ReadIntf(); return err },
+	cases := []struct {
+		name  string
+		input []byte
+		read  func(r *Reader) error
+	}{
+		{"ReadString", str, func(r *Reader) error { _, err := r.ReadString(); return err }},
+		{"ReadStringAsBytes", str, func(r *Reader) error { _, err := r.ReadStringAsBytes(nil); return err }},
+		{"ReadBytes", bin, func(r *Reader) error { _, err := r.ReadBytes(nil); return err }},
+		{"ReadBytesLimit", bin, func(r *Reader) error { _, err := r.ReadBytesLimit(nil, claim); return err }},
+		{"ReadMapKeyPtr", str, func(r *Reader) error { _, err := r.ReadMapKeyPtr(); return err }},
+		{"ReadIntf string", str, func(r *Reader) error { _, err := r.ReadIntf(); return err }},
+		{"ReadIntf array", arr, func(r *Reader) error { _, err := r.ReadIntf(); return err }},
 	}
-	inputs := map[string][]byte{"ReadString": str, "ReadStringAsBytes": str, "ReadBytes": bin, "ReadIntf string": str, "ReadIntf array": arr}
-	for name, read := range cases {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.input) < 5 {
+				t.Fatal("no header to read")
+			}
 			var err error
-			n := allocatedBytes(func() { err = read(NewReader(bytes.NewReader(inputs[name]))) })
+			n := allocatedBytes(func() { err = tc.read(NewReader(bytes.NewReader(tc.input))) })
 			if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 				t.Errorf("error %v, want an end of input", err)
 			}
 			if n > 4*maxPrealloc {
-				t.Errorf("allocated %d bytes for a claim of 4 GiB in %d bytes", n, len(inputs[name]))
+				t.Errorf("allocated %d bytes for a claim of 4 GiB in %d bytes", n, len(tc.input))
 			}
 		})
+	}
+}
+
+// Map keys longer than the read buffer are read whole, and the buffer
+// does not grow to them; shorter ones still come from the buffer.
+func TestReaderLongMapKeys(t *testing.T) {
+	for _, size := range []int{1, 100, 4096, 4097, maxPrealloc + 17} {
+		want := bytes.Repeat([]byte{'k'}, size)
+		var buf bytes.Buffer
+		w := NewWriter(&buf)
+		for range 2 {
+			if err := w.WriteStringFromBytes(want); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		r := NewReader(&buf)
+		bufSize := r.BufferSize()
+		for i := range 2 {
+			key, err := r.ReadMapKeyPtr()
+			if err != nil || !bytes.Equal(key, want) {
+				t.Fatalf("key %d of %d bytes: %v, got %d bytes", i, size, err, len(key))
+			}
+		}
+		if r.BufferSize() != bufSize {
+			t.Fatalf("a %d-byte key grew the buffer from %d to %d bytes", size, bufSize, r.BufferSize())
+		}
 	}
 }
 

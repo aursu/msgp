@@ -528,6 +528,12 @@ fill:
 	if uint64(read) > m.GetMaxStringLength() {
 		return nil, ErrLimitExceeded
 	}
+	if read > m.R.BufferSize() {
+		// Next would grow the buffer to the claimed length at once, and
+		// keep it. A key that long is read as it arrives, into a buffer
+		// of its own, valid at least as long as the slice Next returns.
+		return m.readFullGrow(int64(read))
+	}
 	return m.R.Next(read)
 }
 
@@ -1027,8 +1033,10 @@ const maxPrealloc = 1 << 20
 
 // readFullGrow reads exactly n bytes into a new buffer of exactly n
 // bytes. Up to maxPrealloc it allocates the buffer at once; a larger one
-// grows, doubling, as the data arrives, so that at most twice the bytes
-// received are allocated.
+// grows, doubling, as the data arrives. So the last buffer is at most
+// twice the bytes received, all buffers together less than four times,
+// and while one is copied into the next up to three times are live. A
+// claim with less data behind it costs that, not the claim.
 func (m *Reader) readFullGrow(n int64) (b []byte, err error) {
 	b = make([]byte, min(n, maxPrealloc))
 	filled := 0
@@ -1088,14 +1096,14 @@ func (m *Reader) ReadBytesLimit(scratch []byte, n int64) (b []byte, err error) {
 		return
 	}
 	if int64(cap(scratch)) < read {
-		b = make([]byte, read)
 		if read > int64(m.GetMaxElements()) {
 			err = ErrLimitExceeded
 			return
 		}
-	} else {
-		b = scratch[0:read]
+		// Within n, but still the sender's claim: grown as it arrives.
+		return m.readFullGrow(read)
 	}
+	b = scratch[0:read]
 	_, err = m.R.ReadFull(b)
 	return
 }

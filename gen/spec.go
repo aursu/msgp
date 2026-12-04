@@ -576,12 +576,18 @@ func (p *printer) rangeBlock(ctx *Context, idx string, iter string, t traversal,
 // decodes size elements, and lengthens the slice by one whenever the next
 // element is beyond its length. A full slice doubles, but not beyond size:
 // append would grow a large slice by a quarter at a time, which costs
-// about five times its final size in allocations. does:
+// about five times its final size in allocations. The builtin min is not
+// used: the generated code is compiled in the user's package, which may
+// declare a min of its own. does:
 //
 //	for idx := 0; uint32(idx) < size; idx++ {
 //	    if idx == len(iter) {
 //	        if idx == cap(iter) {
-//	            iter = append(make([]T, 0, min(2*uint64(idx), uint64(size))), iter...)
+//	            if uint64(size) > 2*uint64(idx) {
+//	                iter = append(make([]T, 0, 2*idx), iter...)
+//	            } else {
+//	                iter = append(make([]T, 0, size), iter...)
+//	            }
 //	        }
 //	        iter = iter[:idx+1]
 //	    }
@@ -596,7 +602,11 @@ func (p *printer) rangeBlockGrow(ctx *Context, idx string, iter string, sliceTyp
 	p.printf("\n for %[1]s := 0; uint32(%[1]s) < %[2]s; %[1]s++ {", idx, size)
 	p.printf("\nif %[1]s == len(%[2]s) {", idx, iter)
 	p.printf("\nif %[1]s == cap(%[2]s) {", idx, iter)
-	p.printf("\n%[2]s = append(make(%[3]s, 0, min(2*uint64(%[1]s), uint64(%[4]s))), %[2]s...)", idx, iter, sliceType, size)
+	p.printf("\nif uint64(%[4]s) > 2*uint64(%[1]s) {", idx, iter, sliceType, size)
+	p.printf("\n%[2]s = append(make(%[3]s, 0, 2*%[1]s), %[2]s...)", idx, iter, sliceType, size)
+	p.printf("\n} else {")
+	p.printf("\n%[2]s = append(make(%[3]s, 0, %[4]s), %[2]s...)", idx, iter, sliceType, size)
+	p.printf("\n}")
 	p.printf("\n}")
 	p.printf("\n%[2]s = (%[2]s)[:%[1]s+1]", idx, iter)
 	p.printf("\n}")

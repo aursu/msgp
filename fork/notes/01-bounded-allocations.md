@@ -18,12 +18,25 @@ data. Generated decoders and the stream `Reader` allocated by that claim.
    - a new map gets a size hint of at most 1024;
    - `UnmarshalMsg` refuses a slice or map header that claims more
      elements than there are bytes left (`msgp.ErrShortBytes`): every
-     element takes at least one byte.
+     element takes at least one byte;
+   - the generated code calls no builtin such as `min`: it is compiled in
+     the user's package, which may declare its own (a `func min(a, b int)
+     int` from before Go 1.21 broke the build of the first version).
 2. **Runtime** (`msgp/read.go`), the stream `Reader`:
    - `ReadString`, `ReadStringAsBytes`, `ReadBytes`: up to `maxPrealloc`
      (1 MiB) the buffer is allocated at once, as before; a longer one
      grows, doubling, as the data arrives (`readFullGrow`), and ends
      exactly as long as the value;
+   - `ReadBytesLimit`: the same, within its limit (a field tagged
+     `limit=64MiB` allocated all 64 MiB on a 5-byte header, while a field
+     without a limit allocated 1 MiB); `SetMaxElements` is now checked
+     before the allocation, not after;
+   - `ReadMapKeyPtr`, which every generated `DecodeMsg` of a struct uses
+     for its field names: a key longer than the read buffer is read as
+     it arrives into a buffer of its own. `fwd.Reader.Next` grew the
+     buffer to the claimed length at once and kept it, so a 9-byte
+     message took 4 GiB (aursu/minio decodes field names this way at 164
+     places, peer RPC and on-disk metadata among them);
    - `ReadIntf`: an array is made with a capacity of at most 1024 and
      appended to.
 
@@ -66,6 +79,29 @@ A first version grew with `append`, which lengthens a large slice by a
 quarter at a time: 4.4 times the allocations at 50000 elements, twice the
 time. Doubling, capped at the claim, halves that.
 
+Dense slices of primitives pay more, since each element costs little to
+decode and the growth is most of the work (medians of 10 runs, collector
+on, 4 pinned CPUs):
+
+| `[]int64` / `[]float64`, new destination | before | after |
+|---|---|---|
+| 1000 `int64`, `UnmarshalMsg` | 3.85 µs | 4.11 µs (+7 %) |
+| 1000 `int64`, `DecodeMsg` | 5.50 µs | 5.72 µs (+4 %) |
+| 100000 `int64`, `UnmarshalMsg` | 364 µs | 583 µs (+60 %) |
+| 100000 `int64`, `DecodeMsg` | 600 µs | 849 µs (+42 %) |
+| 100000 `float64`, `UnmarshalMsg` | 312 µs | 510 µs (+63 %) |
+| 100000 `int64`, into a reused slice | 271 µs | 309 µs (+14 %) |
+
+At 100000 elements: 0.8 MB in 1 allocation before, 1.8 MB in 8 after.
+Not narrowed further: for fixed-size primitives `UnmarshalMsg` could
+allocate the whole claim after the bytes-left check (at most 8 bytes per
+byte of input for `int64`), at the price of another branch in the
+generator; aursu/minio decodes no large primitive slices on a hot path.
+
+Strings and bin objects above 1 MiB grow too (`ReadBytes`, medians of 6):
+1 MiB unchanged; 4 MiB 0.33 → 1.09 ms and 4.0 → 7.0 MiB allocated; 64 MiB
+10.7 → 11.6 ms and 64 → 127 MiB.
+
 ## Alternatives rejected
 
 - **Limits (`limit=N`, `//msgp:limit`)**: see Why.
@@ -80,12 +116,37 @@ time. Doubling, capped at the claim, halves that.
 
 ## Not covered
 
+Each of these allocates by a claim on `v1.6.5` as well; none is reached
+by aursu/minio.
+
 - Extensions: `ReadExtension` and `ReadExtensionRaw` peek the whole
   object, and `fwd.Reader.Peek` sizes its buffer by that length (another
-  module). aursu/minio has no extensions.
+  module). `ReadIntf` reaches them with no extension type registered: a
+  10-byte `ext32` header took 4 GiB. aursu/minio has no extensions and no
+  `any` fields.
+- `msgp/setof`: its own generator (`msgp/setof/_gen`) makes sets by the
+  array header; `dd ff ff ff ff` kills the process.
+- Elements of a large fixed size: the cap is 1024 *elements*, so a slice
+  of `[1048576]byte` allocates 1 GiB on a 3-byte header. A bound in
+  bytes needs the element's size, which the generated code does not
+  have without a runtime helper (see Alternatives). aursu/minio's
+  largest fixed array is `[60]AccElem`.
+- `msgp.Raw.DecodeMsg` copies the next object into a buffer of its
+  claimed size.
+- `CopyToJSON`: a string is read with `fwd.Reader.Next` by its claim
+  (aursu/minio uses it only in `docs/debugging` tools).
+- 32-bit platforms: a claim above 2^31 converts to a negative `int`;
+  `DecodeMsg` of a slice panics (`slice bounds out of range`), as on
+  `v1.6.5`, and `readFullGrow` panics once 1 GiB has arrived (on `v1.6.5`
+  at the header). This change removes the panics of `UnmarshalMsg` and of
+  `ReadBytes`/`ReadString` on the header. upstream's own suite fails on
+  386 already (`FuzzReadBytes`), and CI runs amd64 only.
+- Generated code of other modules (madmin-go, minio/pkg, kms-go for
+  aursu/minio) gets the runtime part of this change, not the generator
+  part, until it is regenerated.
 - `ReadIntfBytes` and `ReadMapStrIntfBytes` already compare the count
-  with the bytes left; their amplification is 16 bytes per claimed
-  element.
+  with the bytes left; their amplification is about 16 bytes per claimed
+  array element and about 63 per claimed map entry.
 
 ## Tests
 
@@ -98,9 +159,61 @@ time. Doubling, capped at the claim, halves that.
   destinations.
 - `msgp/read_prealloc_test.go`: `str32`, `bin32` and array headers
   claiming 2^32-1 with three bytes behind them end with an end-of-input
-  error under 4 MiB; values around and above 1 MiB read whole, `ReadBytes`
-  into a buffer of exactly their length; a 5120-element `ReadIntf` array.
+  error under 4 MiB, through `ReadString`, `ReadStringAsBytes`,
+  `ReadBytes`, `ReadBytesLimit`, `ReadMapKeyPtr` and `ReadIntf`; values
+  around and above 1 MiB read whole, `ReadBytes` into a buffer of exactly
+  their length; map keys of 1 byte to 1 MiB + 17 read whole without
+  growing the read buffer; a 5120-element `ReadIntf` array.
+- `_generated/prealloc_test.go` also decodes a struct whose field name
+  claims 2^32-1 bytes.
+- A package that declares its own `func min(a, b int) int` builds with
+  the generated code.
+- Mutations caught: `ReadMapKeyPtr` through `Next` again (4 GiB for 8
+  bytes, the buffer grown to a 4096-byte key, 4 GiB for the 9-byte field
+  name); `ReadBytesLimit` allocating by the claim again.
 - On `v1.6.5` the same tests allocate 4 295 004 584 bytes for an 8-byte
   message and are killed at a 2 GiB limit.
 - `go test ./... ./_generated` passes, also under `-race` for `msgp` and
   `_generated`; `tinygotest` needs TinyGo and was not run.
+
+## Review (2026-12-04)
+
+A review of this PR, checked claim by claim against the code, and every
+claim about behaviour reproduced on `v1.6.5` and on this branch (Go
+1.27.4, 2 GiB container; 386 binaries for the 32-bit claims).
+
+**Changed:**
+
+- **The builtin `min` in generated code** broke packages with a `min` of
+  their own: replaced by `if`/`else`, same capacities.
+- **`ReadBytesLimit`** still allocated by the claim within its limit.
+- **`TestReaderClaims`** joined cases and inputs by a string key; a
+  mistyped key read nothing and passed (shown on `v1.6.5`). One list now,
+  and a case without a header fails.
+- **The `readFullGrow` comment** said at most twice the bytes received
+  are allocated: the last buffer is; all of them together stay under four
+  times, and three times are live during a copy.
+- The process-wide allocation counters of the tests are marked as
+  unsafe for parallel tests.
+
+**Found while checking it:** `ReadMapKeyPtr` (field names) allocated by
+the claim through `fwd.Reader.Next` — the most common path of all, and
+not in the review. Fixed, see What.
+
+**Not changed:**
+
+- **"`ReadMapStrIntf` and the map branch of `ReadIntf` allocate by the
+  header":** they make the map without a size hint.
+- **A stricter bytes-left check for maps** (two bytes per entry): it
+  only decides how early the error comes; the size hint is capped at
+  1024 anyway.
+- **"The error context changes from `Elems[1]` to `Elems`":**
+  `ErrShortBytes` carries no context (`WrapError` returns it bare); the
+  text is the same before and after.
+- **`for b.Loop()` and range over int need Go 1.24:** `go.mod` already
+  says `go 1.24`, and CI runs 1.24–1.26.
+- `setof`, large fixed-size elements, `msgp.Raw`, 32-bit: present on
+  `v1.6.5`, listed under Not covered.
+- The cost on dense primitives was real and is in Cost now; its cause is
+  the growth, not lost bounds-check elimination (the element check is
+  there on `v1.6.5` too; one more slice check per element).

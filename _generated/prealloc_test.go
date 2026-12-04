@@ -12,7 +12,9 @@ import (
 
 const claim = 0xffffffff // the largest count a header can carry
 
-// allocated returns the bytes allocated while f runs.
+// allocated returns the bytes allocated while f runs. It reads the
+// counters of the whole process: a test that uses it must not run in
+// parallel with others.
 func allocated(f func()) uint64 {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -34,6 +36,9 @@ func TestPreallocClaims(t *testing.T) {
 	}
 	nested := msgp.AppendArrayHeader(msgp.AppendString(msgp.AppendMapHeader(nil, 1), "Nested"), 1)
 	tuple := msgp.AppendString(msgp.AppendArrayHeader(nil, 2), "volume")
+	// A field name of 2^32-1 bytes: the stream decoder reads it with
+	// ReadMapKeyPtr.
+	longName := append(msgp.AppendMapHeader(nil, 1), 0xdb, 0xff, 0xff, 0xff, 0xff, 'a', 'b', 'c')
 	cases := []struct {
 		name string
 		msg  []byte
@@ -77,6 +82,12 @@ func TestPreallocClaims(t *testing.T) {
 			msgp.Decodable
 		} {
 			return &PreallocMaps{}
+		}},
+		{"field name", longName, func() interface {
+			msgp.Unmarshaler
+			msgp.Decodable
+		} {
+			return &PreallocSlices{}
 		}},
 		{"slice in a tuple", msgp.AppendArrayHeader(tuple, claim), func() interface {
 			msgp.Unmarshaler
