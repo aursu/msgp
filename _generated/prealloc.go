@@ -1,5 +1,7 @@
 package _generated
 
+import "time"
+
 //go:generate msgp
 
 // Types for the tests of bounded preallocation: a decoder must not
@@ -26,4 +28,9 @@ type PreallocMaps struct {
 type PreallocTuple struct {
 	Volume string
 	Elems  []PreallocElem
+}
+
+// PreallocTimes holds the largest small base type, 24 bytes on 64-bit.
+type PreallocTimes struct {
+	Times []time.Time
 }

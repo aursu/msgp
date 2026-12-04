@@ -526,15 +526,52 @@ const preallocLimit = 1024
 // preallocLimit elements. rangeBlockGrow, which must follow, appends the
 // rest as they decode.
 func (p *printer) resizeSlice(size string, s *Slice) {
-	p.printf("\nif cap(%[1]s) >= int(%[2]s) { %[1]s = (%[1]s)[:%[2]s] } else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
+	// uint64, not int: on a 32-bit platform int of a size above 2^31 is
+	// negative, and a slice of no capacity would pass and be resliced.
+	p.printf("\nif uint64(cap(%[1]s)) >= uint64(%[2]s) { %[1]s = (%[1]s)[:%[2]s] } else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
 }
 
 // resizeSliceNoNil will resize a slice and will not allow nil slices.
 // See resizeSlice.
 func (p *printer) resizeSliceNoNil(size string, s *Slice) {
-	p.printf("\nif %[1]s != nil && cap(%[1]s) >= int(%[2]s) {", s.Varname(), size)
+	p.printf("\nif %[1]s != nil && uint64(cap(%[1]s)) >= uint64(%[2]s) {", s.Varname(), size)
 	p.printf("\n%[1]s = (%[1]s)[:%[2]s]", s.Varname(), size)
 	p.printf("\n} else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
+}
+
+// resizeSliceFull makes the slice ready for size elements at once: an
+// existing one that is large enough is reused, otherwise one of size
+// elements is made. Only for an unmarshaler after shortBytesCheck, and an
+// element of at most 24 bytes (smallBase): the message is in memory, so
+// the slice is bounded by the bytes received.
+func (p *printer) resizeSliceFull(size string, s *Slice) {
+	if s.isAllowNil {
+		p.printf("\nif %[1]s != nil && uint64(cap(%[1]s)) >= uint64(%[2]s) {", s.Varname(), size)
+	} else {
+		p.printf("\nif uint64(cap(%[1]s)) >= uint64(%[2]s) {", s.Varname(), size)
+	}
+	p.printf("\n%[1]s = (%[1]s)[:%[2]s]", s.Varname(), size)
+	p.printf("\n} else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName())
+}
+
+// smallBase reports whether e is a base type of at most 24 bytes in
+// memory (time.Time and the []byte element of a [][]byte are the
+// largest), not a shim or a type of the user's (extensions, marshalers),
+// whose size is unknown. A shim may name only one of its two functions
+// ("using:/fromBase"), so either one makes it a shim.
+func smallBase(e Elem) bool {
+	b, ok := e.(*BaseElem)
+	if !ok || b.ShimToBase != "" || b.ShimFromBase != "" {
+		return false
+	}
+	switch b.Value {
+	case Bytes, String, Float32, Float64, Complex64, Complex128,
+		Uint, Uint8, Uint16, Uint32, Uint64, Byte,
+		Int, Int8, Int16, Int32, Int64, Bool, Intf, Time, Duration,
+		JsonNumber, AInt64, AUint64, AInt32, AUint32, ABool:
+		return true
+	}
+	return false
 }
 
 // shortBytesCheck refuses, in an unmarshaler, a header that claims more

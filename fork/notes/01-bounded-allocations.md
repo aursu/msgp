@@ -93,10 +93,8 @@ on, 4 pinned CPUs):
 | 100000 `int64`, into a reused slice | 271 µs | 309 µs (+14 %) |
 
 At 100000 elements: 0.8 MB in 1 allocation before, 1.8 MB in 8 after.
-Not narrowed further: for fixed-size primitives `UnmarshalMsg` could
-allocate the whole claim after the bytes-left check (at most 8 bytes per
-byte of input for `int64`), at the price of another branch in the
-generator; aursu/minio decodes no large primitive slices on a hot path.
+Narrowed in the second change below: `UnmarshalMsg` makes a slice of a
+small base type at its claimed length again.
 
 Strings and bin objects above 1 MiB grow too (`ReadBytes`, medians of 6):
 1 MiB unchanged; 4 MiB 0.33 → 1.09 ms and 4.0 → 7.0 MiB allocated; 64 MiB
@@ -135,12 +133,22 @@ by aursu/minio.
   claimed size.
 - `CopyToJSON`: a string is read with `fwd.Reader.Next` by its claim
   (aursu/minio uses it only in `docs/debugging` tools).
-- 32-bit platforms: a claim above 2^31 converts to a negative `int`;
-  `DecodeMsg` of a slice panics (`slice bounds out of range`), as on
-  `v1.6.5`, and `readFullGrow` panics once 1 GiB has arrived (on `v1.6.5`
-  at the header). This change removes the panics of `UnmarshalMsg` and of
-  `ReadBytes`/`ReadString` on the header. upstream's own suite fails on
-  386 already (`FuzzReadBytes`), and CI runs amd64 only.
+- 32-bit platforms: a claim above 2^31 converts to a negative `int`.
+  The generated code no longer panics on it (second change below),
+  with one exception: `UnmarshalMsg` of a base slice whose claim times
+  the element size exceeds the address space (on 386 at least 2^32/20
+  `time.Time` in a message of that many bytes, 205 MiB) panics with
+  `makeslice: len out of range`, as on `v1.6.5`; just below that size
+  the process dies of out of memory, as it would for a valid message of
+  that size. A guard would cost a second copy of each element body in
+  the generated code, and an error there would refuse slices that do
+  decode on 386 (400 million `int64`). The runtime still does where it converts a 32-bit length to `int` before
+  comparing it with what is left, as on `v1.6.5`: `ReadMapKeyZC` and the
+  other zero-copy string reads (`read_bytes.go`), `ReadIntfBytes` (map
+  and array hints), `read.go`, `extension.go`, `json.go`; shown on 386 by
+  a field name claiming 2^32-1 bytes in `UnmarshalMsg`. `readFullGrow`
+  panics once 1 GiB has arrived. upstream's own suite fails on 386
+  already (`FuzzReadBytes`), and CI runs amd64 only.
 - Generated code of other modules (madmin-go, minio/pkg, kms-go for
   aursu/minio) gets the runtime part of this change, not the generator
   part, until it is regenerated.
@@ -217,3 +225,80 @@ not in the review. Fixed, see What.
 - The cost on dense primitives was real and is in Cost now; its cause is
   the growth, not lost bounds-check elimination (the element check is
   there on `v1.6.5` too; one more slice check per element).
+
+## Second change (2026-12-04)
+
+From the review of aursu/minio #140, measured there and here.
+
+**What:**
+
+- **The capacity check of a reused slice compares in `uint64`**
+  (`resizeSlice`, `resizeSliceNoNil`): on a 32-bit platform `int` of a
+  claim above 2^31 is negative, so a slice of no capacity passed the
+  check and was resliced to the claim: `DecodeMsg` of a slice panicked on
+  a 5-byte header, as on `v1.6.5`. On 386, `TestPreallocClaims` now
+  passes every slice and map case; it stops at the field name, in the
+  runtime (Not covered).
+- **`UnmarshalMsg` makes a slice of a small base type at its claimed
+  length at once** (`smallBase`, `resizeSliceFull`): numbers, `bool`,
+  `string`, `[]byte`, `time.Time`, `time.Duration`, `json.Number`,
+  `interface{}` and the atomic types, not shims, extensions or
+  marshalers, whose size is not known. A shim counts whichever of its
+  two functions it names: `using:/fromBase` leaves the first empty, and
+  without that check a shim of a 32 KiB type allocated 655 MB for a
+  20 KB message (from the review of this PR). The bytes-left check comes
+  first and the message is in memory, so the slice is bounded by the
+  bytes received: 24 bytes per byte for the largest (`time.Time`, the
+  `[]byte` element of a `[][]byte`), plus the allocator's rounding
+  (measured: up to 29.8 bytes per byte at 1366 elements, 24.01 at
+  2^20+1). That bound is the slice's own buffer: the elements allocate
+  what they hold, as before (`[]interface{}` of empty maps: 64 bytes per
+  byte, as on `v1.6.5`; 80 on `v1.6.5-aursu.1`). After an error the
+  slice keeps its claimed length, as on `v1.6.5` (1024 on
+  `v1.6.5-aursu.1`). Slices of other types, and every `DecodeMsg`, grow
+  as before.
+
+**Measured** (media-gw, golang:1.27.4, `UnmarshalMsg` of `[]int` into a
+new destination, `v1.6.5-aursu.1` → this change):
+
+| elements | time | allocations |
+|---|---|---|
+| 1000 | 4.11 → 4.10 µs | 1 → 1 |
+| 5000 | 26.0 → 18.4 µs | 4 → 1 |
+| 100000 | 543 → 369 µs | 8 → 1 |
+
+369 µs is what `v1.6.5` took (364 µs, Cost). In aursu/minio this is the
+xl.meta of an object of more than 1024 parts (aursu/minio note 93).
+
+Into a reused slice (100000 `int`), the +14 % of Cost came back to the
+time of `v1.6.5` in three of four layouts measured (272 or 295 µs; the
+fourth stays at +9 %, a layout effect: its loop matches upstream's but
+for one hoisted load). What goes away is the compare of the index with
+the length at every element; the bounds check of the element store is
+there in all three versions.
+
+**Not done:** slicing to the new capacity at once in the growth loop,
+proposed by the same review: measured in aursu/minio, no gain (54.2
+against 54.4 µs for 10000 `int64`); the cost is the allocations and
+copies of the growth.
+
+**Tests:** `TestPreallocUnmarshalBaseOnce` (two slices of 5000 base
+elements, two allocations; eight on `v1.6.5-aursu.1`);
+`TestPreallocUnmarshalBaseBound` (2^20+1 `time.Time` claimed within as
+many bytes allocate at most 24 bytes per byte plus 64 KiB); `TestSmallBase`
+(`gen`: shims with either function, extensions and marshalers are not
+made at once; fails without the `ShimFromBase` check);
+`TestPreallocClaims` on 386 (panicked on the first slice case on
+`v1.6.5-aursu.1`; the 386 build of the tests needed the benchmark's
+constant to fit an `int`); `BenchmarkPreallocUnmarshalInts`. `go test ./... ./_generated` passes;
+`tinygotest` needs TinyGo and was not run.
+
+The review of this PR, checked claim by claim and measured on media-gw
+(Go 1.27.4, amd64 and 386): the shim hole and the 386 build of the tests
+were fixed here; the bound, the 32-bit exception, the reused-slice
+result and the length after an error are written above. Not changed:
+the asymmetry of `resizeSliceFull`, which tests `allownil` inside while
+`resizeSlice` and `resizeSliceNoNil` leave it to the caller (one caller,
+one place to read); slices of fixed-size arrays (`[][32]byte`) keep the
+growth, since `[N]byte` is an array element, not a base type, and none
+is decoded at length in aursu/minio.

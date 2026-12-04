@@ -521,12 +521,21 @@ func (u *unmarshalGen) gSlice(s *Slice) {
 	u.p.declare(sz, u32)
 	u.assignArray(sz, arrayHeader, 0)
 	u.p.shortBytesCheck(sz, u.ctx.ArgsStr())
+	setTypeParams(s.Els, s.typeParams)
+	if smallBase(s.Els) {
+		// After shortBytesCheck the claim is at most the bytes left, and
+		// the message is in memory: a slice of a small base type is made
+		// at its length at once, at most 24 bytes per byte received,
+		// instead of growing by doubling.
+		u.p.resizeSliceFull(sz, s)
+		u.p.rangeBlock(u.ctx, s.Index, s.Varname(), u, s.Els)
+		return
+	}
 	if s.isAllowNil {
 		u.p.resizeSliceNoNil(sz, s)
 	} else {
 		u.p.resizeSlice(sz, s)
 	}
-	setTypeParams(s.Els, s.typeParams)
 	u.p.rangeBlockGrow(u.ctx, s.Index, s.Varname(), s.TypeName(), sz, u, s.Els)
 }
 
