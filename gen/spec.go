@@ -555,11 +555,13 @@ func (p *printer) resizeSliceFull(size string, s *Slice) {
 }
 
 // smallBase reports whether e is a base type of at most 24 bytes in
-// memory (time.Time and []byte are the largest), not a shim or a type of
-// the user's (extensions, marshalers), whose size is unknown.
+// memory (time.Time and the []byte element of a [][]byte are the
+// largest), not a shim or a type of the user's (extensions, marshalers),
+// whose size is unknown. A shim may name only one of its two functions
+// ("using:/fromBase"), so either one makes it a shim.
 func smallBase(e Elem) bool {
 	b, ok := e.(*BaseElem)
-	if !ok || b.ShimToBase != "" {
+	if !ok || b.ShimToBase != "" || b.ShimFromBase != "" {
 		return false
 	}
 	switch b.Value {
