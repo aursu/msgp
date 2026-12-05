@@ -149,9 +149,10 @@ by aursu/minio.
   a field name claiming 2^32-1 bytes in `UnmarshalMsg`. `readFullGrow`
   panics once 1 GiB has arrived. upstream's own suite fails on 386
   already (`FuzzReadBytes`), and CI runs amd64 only.
-- Generated code of other modules (madmin-go, minio/pkg, kms-go for
-  aursu/minio) gets the runtime part of this change, not the generator
-  part, until it is regenerated.
+- Generated code of other modules gets the runtime part of this change,
+  not the generator part, until it is regenerated. For aursu/minio that
+  is `minio/zipindex` `v0.5.1` (`file_gen.go`). madmin-go is
+  regenerated (corrected 2026-12-05, see Correction below).
 - `ReadIntfBytes` and `ReadMapStrIntfBytes` already compare the count
   with the bytes left; their amplification is about 16 bytes per claimed
   array element and about 63 per claimed map entry.
@@ -302,3 +303,23 @@ the asymmetry of `resizeSliceFull`, which tests `allownil` inside while
 one place to read); slices of fixed-size arrays (`[][32]byte`) keep the
 growth, since `[N]byte` is an array element, not a base type, and none
 is decoded at length in aursu/minio.
+
+## Correction (2026-12-05)
+
+Not covered said that madmin-go, minio/pkg and kms-go are modules with
+generated code that aursu/minio uses, and that madmin-go gets only the
+runtime part until it is regenerated. Checked against aursu/minio's
+`go.mod` and the module sources (Go module cache, golang:1.27.4):
+
+- **madmin-go is regenerated**: aursu/minio-madmin-go `v3.0.110-aursu.1`
+  (its #1) is generated with `v1.6.5-aursu.2`, and aursu/minio replaces
+  `github.com/minio/madmin-go/v3` with it.
+- **minio/pkg `v3.1.3` and kms-go have no generated code**: no
+  `*_gen.go`. minio/pkg imports `msgp` only in `xtime/time.go`, by hand,
+  for a `Duration` read as one `int64`; kms-go (`kes` `v0.3.1`, `kms`
+  `v0.6.0`) does not import it.
+- **minio/zipindex `v0.5.1` has generated code and is not regenerated**:
+  `file_gen.go` makes its slices and maps by the header. aursu/minio
+  decodes with it the zip index it keeps in the metadata of a zip object
+  (`cmd/s3-zip-handlers.go`).
+
