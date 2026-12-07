@@ -360,6 +360,11 @@ type Map struct {
 	AllowBinMaps  bool   // Allow maps with binary keys to be used (default false)
 	AutoMapShims  bool   // Automatically shim map keys of builtin types(default false)
 	isAllowNil    bool
+
+	// Recursive is set when the map's values lead back to the type being
+	// decoded (see parse.markRecursive): such a map is made without a size
+	// hint, as nested headers would multiply it by the depth.
+	Recursive bool
 }
 
 func (m *Map) SetVarname(s string) {
@@ -431,6 +436,12 @@ type Slice struct {
 	Index      string
 	isAllowNil bool
 	Els        Elem // The type of each element
+
+	// Recursive is set when the slice's elements lead back to the type
+	// being decoded (see parse.markRecursive): such a slice starts with one
+	// element and doubles, as nested headers would multiply a larger start
+	// by the depth.
+	Recursive bool
 }
 
 func (s *Slice) SetVarname(a string) {

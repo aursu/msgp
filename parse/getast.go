@@ -117,6 +117,7 @@ func File(name string, unexported bool, directives []string) (*FileSet, error) {
 	fs.process()
 	fs.applyDirectives()
 	fs.propInline()
+	fs.markRecursive()
 
 	return fs, nil
 }

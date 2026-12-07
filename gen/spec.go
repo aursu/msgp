@@ -400,9 +400,15 @@ func (p *printer) resizeMap(size string, m *Map) {
 		return
 	}
 	p.printf("\nif %s == nil {", vn)
-	// Not more than preallocLimit on the word of the header: the map
-	// grows as its entries decode.
-	p.printf("\nif %[3]s > %[4]d { %[1]s = make(%[2]s, %[4]d) } else { %[1]s = make(%[2]s, %[3]s) }", vn, m.TypeName(), size, preallocLimit)
+	if m.Recursive {
+		// No hint at all: each level of a recursive message has its own
+		// header (recursiveLimit).
+		p.printf("\n%[1]s = make(%[2]s)", vn, m.TypeName())
+	} else {
+		// Not more than preallocLimit on the word of the header: the map
+		// grows as its entries decode.
+		p.printf("\nif %[3]s > %[4]d { %[1]s = make(%[2]s, %[4]d) } else { %[1]s = make(%[2]s, %[3]s) }", vn, m.TypeName(), size, preallocLimit)
+	}
 	p.printf("\n} else if len(%s) > 0 {", vn)
 	p.clearMap(vn)
 	p.closeblock()
@@ -521,6 +527,24 @@ func (p *printer) wrapErrCheck(ctx string) {
 // the data received.
 const preallocLimit = 1024
 
+// recursiveLimit is preallocLimit for a slice whose elements lead back to
+// the type being decoded (Slice.Recursive). Every level of a nested message
+// has a header of its own, read before its first element, so a limit of n
+// is paid once per level: with 1024, a message of 55 KB nested 5000 levels
+// deep made 942 MB of slices (about 17000 bytes per byte). With 1, the
+// slices follow the elements decoded, and the doubling of rangeBlockGrow
+// costs at most about twice the final slice.
+const recursiveLimit = 1
+
+// sliceLimit is the number of elements a new slice of s starts with at
+// most.
+func sliceLimit(s *Slice) int {
+	if s.Recursive {
+		return recursiveLimit
+	}
+	return preallocLimit
+}
+
 // resizeSlice makes the slice ready for size elements: an existing one
 // that is large enough is reused, otherwise a new one is made, of at most
 // preallocLimit elements. rangeBlockGrow, which must follow, appends the
@@ -528,7 +552,7 @@ const preallocLimit = 1024
 func (p *printer) resizeSlice(size string, s *Slice) {
 	// uint64, not int: on a 32-bit platform int of a size above 2^31 is
 	// negative, and a slice of no capacity would pass and be resliced.
-	p.printf("\nif uint64(cap(%[1]s)) >= uint64(%[2]s) { %[1]s = (%[1]s)[:%[2]s] } else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
+	p.printf("\nif uint64(cap(%[1]s)) >= uint64(%[2]s) { %[1]s = (%[1]s)[:%[2]s] } else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), sliceLimit(s))
 }
 
 // resizeSliceNoNil will resize a slice and will not allow nil slices.
@@ -536,7 +560,7 @@ func (p *printer) resizeSlice(size string, s *Slice) {
 func (p *printer) resizeSliceNoNil(size string, s *Slice) {
 	p.printf("\nif %[1]s != nil && uint64(cap(%[1]s)) >= uint64(%[2]s) {", s.Varname(), size)
 	p.printf("\n%[1]s = (%[1]s)[:%[2]s]", s.Varname(), size)
-	p.printf("\n} else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), preallocLimit)
+	p.printf("\n} else if %[2]s > %[4]d { %[1]s = make(%[3]s, %[4]d) } else { %[1]s = make(%[3]s, %[2]s) }", s.Varname(), size, s.TypeName(), sliceLimit(s))
 }
 
 // resizeSliceFull makes the slice ready for size elements at once: an
